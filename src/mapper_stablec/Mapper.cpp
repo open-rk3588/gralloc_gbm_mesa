@@ -24,9 +24,31 @@
 #include <gralloctypes/Gralloc4.h>
 #include <mutex>
 #include <unordered_map>
+#include <string.h>
+#include <sync/sync.h>
 
 #include "gralloc_gbm_mesa.h"
 #include "log.h"
+
+// Helper function to validate buffer handle
+static bool isValidBufferHandle(buffer_handle_t handle) {
+    if (!handle) return false;
+    gralloc_handle_t* hnd = gralloc_handle(handle);
+    if (!hnd) return false;
+    if (hnd->magic != GRALLOC_HANDLE_MAGIC) {
+        log_e("Invalid buffer handle magic: 0x%x (expected 0x%x)", hnd->magic, GRALLOC_HANDLE_MAGIC);
+        return false;
+    }
+    if (hnd->version != GRALLOC_HANDLE_VERSION) {
+        log_e("Invalid buffer handle version: %d (expected %d)", hnd->version, GRALLOC_HANDLE_VERSION);
+        return false;
+    }
+    if (hnd->prime_fd < 0) {
+        log_e("Invalid prime_fd: %d", hnd->prime_fd);
+        return false;
+    }
+    return true;
+}
 
 using aidl::android::hardware::graphics::common::BlendMode;
 using aidl::android::hardware::graphics::common::Dataspace;
@@ -45,8 +67,8 @@ using android::base::unique_fd;
     }
 
 #define VALIDATE_BUFFER_HANDLE(bufferHandle)                    \
-    if (!(bufferHandle)) {                                      \
-        log_e("Failed to %s. Null buffer_handle_t.", __func__); \
+    if (!isValidBufferHandle(bufferHandle)) {                   \
+        log_e("Failed to %s. Invalid buffer_handle_t.", __func__); \
         return AIMAPPER_ERROR_BAD_BUFFER;                       \
     }
 
@@ -65,21 +87,33 @@ int getPlaneLayouts(uint32_t gbmFormat, std::vector<PlaneLayout>* outPlaneLayout
 
 // We store the all of metadata with a K,V map [int, struct gralloc_metadata] named gralloc_metadata_prime_fd_map.
 static std::unordered_map<int, struct gralloc_metadata *> gralloc_metadata_prime_fd_map;
+static std::mutex gralloc_metadata_mutex;
 
 // Use the existing metadata or create it if it doesn't exist.
 static int createMetadata(gralloc_handle_t *handle, struct gralloc_metadata **outMetadata) {
+    if (!handle || handle->prime_fd < 0) {
+        log_e("Invalid handle or prime_fd for metadata creation");
+        return -EINVAL;
+    }
+
+    std::lock_guard<std::mutex> lock(gralloc_metadata_mutex);
     auto it = gralloc_metadata_prime_fd_map.find(handle->prime_fd);
     gralloc_metadata_t *md = (it != gralloc_metadata_prime_fd_map.end()) ? it->second : nullptr;
     if (!md) {
         log_d("Could not found metadata for handle (fd=%d), create new one.", handle->prime_fd);
-        md = new gralloc_metadata {
-            .prime_fd = handle->prime_fd,
-            .blend_mode = BlendMode::NONE,
-            .dataspace = Dataspace::UNKNOWN,
-            .cta861_3 = {},
-            .smpte2086 = {},
-        };
-        gralloc_metadata_prime_fd_map[handle->prime_fd] = md;
+        try {
+            md = new gralloc_metadata {
+                .prime_fd = handle->prime_fd,
+                .blend_mode = BlendMode::NONE,
+                .dataspace = Dataspace::UNKNOWN,
+                .cta861_3 = {},
+                .smpte2086 = {},
+            };
+            gralloc_metadata_prime_fd_map[handle->prime_fd] = md;
+        } catch (const std::bad_alloc& e) {
+            log_e("Failed to allocate metadata for handle (fd=%d): %s", handle->prime_fd, e.what());
+            return -ENOMEM;
+        }
     }
     *outMetadata = md;
     return 0;
@@ -98,7 +132,15 @@ class GbmMesaMapperV5 final : public vendor::mapper::IMapperV5Impl {
         }
     }
 
-    ~GbmMesaMapperV5() override = default;
+    ~GbmMesaMapperV5() override {
+        // Clean up all metadata on destruction
+        std::lock_guard<std::mutex> lock(gralloc_metadata_mutex);
+        for (auto& pair : gralloc_metadata_prime_fd_map) {
+            delete pair.second;
+        }
+        gralloc_metadata_prime_fd_map.clear();
+        log_i("GbmMesaMapperV5 destructor: cleaned up all metadata");
+    }
 
     AIMapper_Error importBuffer(const native_handle_t* _Nonnull handle,
                                 buffer_handle_t _Nullable* _Nonnull outBufferHandle) override;
@@ -163,7 +205,33 @@ class GbmMesaMapperV5 final : public vendor::mapper::IMapperV5Impl {
 void GbmMesaMapperV5::dumpBuffer(
         buffer_handle_t handle,
         std::function<void(AIMapper_MetadataType, const std::vector<uint8_t>&)> callback) {
-    // TODO: Finish this function
+    gralloc_handle_t* hnd = gralloc_handle(handle);
+    if (!hnd) {
+        log_e("Failed to dump buffer. Invalid handle.");
+        return;
+    }
+
+    // Dump basic buffer information
+    auto dumpMetadata = [&](StandardMetadataType type, const auto& data) {
+        AIMapper_MetadataType metadataType = {STANDARD_METADATA_NAME, static_cast<int64_t>(type)};
+        std::vector<uint8_t> buffer(sizeof(data));
+        memcpy(buffer.data(), &data, sizeof(data));
+        callback(metadataType, buffer);
+    };
+
+    // Dump key metadata
+    dumpMetadata(StandardMetadataType::BUFFER_ID, reinterpret_cast<uint64_t>(handle));
+    dumpMetadata(StandardMetadataType::WIDTH, static_cast<int32_t>(hnd->width));
+    dumpMetadata(StandardMetadataType::HEIGHT, static_cast<int32_t>(hnd->height));
+    dumpMetadata(StandardMetadataType::PIXEL_FORMAT_REQUESTED, static_cast<PixelFormat>(hnd->format));
+    dumpMetadata(StandardMetadataType::USAGE, static_cast<BufferUsage>(hnd->usage));
+    
+    // Dump stride
+    auto stride = gralloc_gm_android_caculate_pixel_stride(hnd->format, hnd->stride);
+    dumpMetadata(StandardMetadataType::STRIDE, static_cast<int32_t>(stride));
+
+    log_d("Dumped buffer metadata for handle (fd=%d, size=%dx%d, format=%d)", 
+          hnd->prime_fd, hnd->width, hnd->height, hnd->format);
 }
 
 AIMapper_Error GbmMesaMapperV5::importBuffer(
@@ -176,6 +244,20 @@ AIMapper_Error GbmMesaMapperV5::importBuffer(
         return AIMAPPER_ERROR_BAD_BUFFER;
     }
 
+    // Validate the handle structure before import
+    if (bufferHandle->numFds != GRALLOC_HANDLE_NUM_FDS || 
+        bufferHandle->numInts != GRALLOC_HANDLE_NUM_INTS) {
+        log_e("Failed to importBuffer. Invalid handle format (fds=%d, ints=%d)", 
+              bufferHandle->numFds, bufferHandle->numInts);
+        return AIMAPPER_ERROR_BAD_BUFFER;
+    }
+
+    gralloc_handle_t* hnd = gralloc_handle(bufferHandle);
+    if (!hnd || hnd->magic != GRALLOC_HANDLE_MAGIC || hnd->version != GRALLOC_HANDLE_VERSION) {
+        log_e("Failed to importBuffer. Invalid gralloc handle");
+        return AIMAPPER_ERROR_BAD_BUFFER;
+    }
+
     native_handle_t* importedBufferHandle = native_handle_clone(bufferHandle);
     if (!importedBufferHandle) {
         log_e("Failed to importBuffer. Handle clone failed: %s.", strerror(errno));
@@ -183,15 +265,17 @@ AIMapper_Error GbmMesaMapperV5::importBuffer(
     }
 
     // Import buffer into GBM
-    log_i("Importing buffer to GBM...");
+    log_v("Importing buffer to GBM (fd=%d, %dx%d, format=%d)...", 
+          hnd->prime_fd, hnd->width, hnd->height, hnd->format);
     int ret = gralloc_gm_buffer_import(importedBufferHandle);
     if (ret) {
-        log_i("do gralloc_gm_buffer_import failed, ret=%d", ret);
+        log_e("gralloc_gm_buffer_import failed, ret=%d", ret);
         native_handle_close(importedBufferHandle);
         native_handle_delete(importedBufferHandle);
         return AIMAPPER_ERROR_NO_RESOURCES;
     }
 
+    log_v("Successfully imported buffer (fd=%d)", hnd->prime_fd);
     *outBufferHandle = importedBufferHandle;
     return AIMAPPER_ERROR_NONE;
 }
@@ -200,13 +284,25 @@ AIMapper_Error GbmMesaMapperV5::freeBuffer(buffer_handle_t _Nonnull buffer) {
     VALIDATE_DRIVER_AND_BUFFER_HANDLE(buffer)
     gralloc_handle_t *hnd = gralloc_handle(buffer);
 
-    auto it_meta = gralloc_metadata_prime_fd_map.find(hnd->prime_fd);
-    if (it_meta != gralloc_metadata_prime_fd_map.end()) {
-        delete it_meta->second;
-        gralloc_metadata_prime_fd_map.erase(it_meta);
+    if (!hnd || hnd->prime_fd < 0) {
+        log_e("Invalid handle for freeBuffer");
+        return AIMAPPER_ERROR_BAD_BUFFER;
     }
+
+    // Thread-safe metadata cleanup
+    {
+        std::lock_guard<std::mutex> lock(gralloc_metadata_mutex);
+        auto it_meta = gralloc_metadata_prime_fd_map.find(hnd->prime_fd);
+        if (it_meta != gralloc_metadata_prime_fd_map.end()) {
+            delete it_meta->second;
+            gralloc_metadata_prime_fd_map.erase(it_meta);
+            log_d("Freed metadata for handle (fd=%d)", hnd->prime_fd);
+        }
+    }
+    
     int ret = gralloc_gm_buffer_free(buffer);
     if (ret) {
+        log_e("Failed to free buffer in GBM: %d", ret);
         return AIMAPPER_ERROR_BAD_BUFFER;
     }
 
@@ -235,6 +331,31 @@ AIMapper_Error GbmMesaMapperV5::lock(buffer_handle_t _Nonnull bufferHandle, uint
         return AIMAPPER_ERROR_BAD_VALUE;
     }
 
+    // Validate region bounds
+    gralloc_handle_t* hnd = gralloc_handle(bufferHandle);
+    if (!hnd) {
+        log_e("Failed to lock. Invalid gralloc handle.");
+        return AIMAPPER_ERROR_BAD_BUFFER;
+    }
+
+    if (region.left < 0 || region.top < 0 || 
+        region.right > static_cast<int32_t>(hnd->width) || 
+        region.bottom > static_cast<int32_t>(hnd->height) ||
+        region.left >= region.right || region.top >= region.bottom) {
+        log_e("Failed to lock. Invalid region [%d,%d,%d,%d] for buffer %dx%d", 
+              region.left, region.top, region.right, region.bottom, hnd->width, hnd->height);
+        return AIMAPPER_ERROR_BAD_VALUE;
+    }
+
+    // Wait for acquire fence if provided
+    if (acquireFence.get() >= 0) {
+        int ret = sync_wait(acquireFence.get(), 3000); // 3 second timeout
+        if (ret < 0) {
+            log_e("Failed to wait for acquire fence: %s", strerror(errno));
+            return AIMAPPER_ERROR_BAD_VALUE;
+        }
+    }
+
     int usage = static_cast<int>(cpuUsage);
     int ret = gralloc_gbm_bo_lock(bufferHandle, usage, 
                                  region.left, region.top, 
@@ -246,6 +367,8 @@ AIMapper_Error GbmMesaMapperV5::lock(buffer_handle_t _Nonnull bufferHandle, uint
         return AIMAPPER_ERROR_BAD_VALUE;
     }
 
+    log_v("Successfully locked buffer (fd=%d) region [%d,%d,%d,%d] usage=0x%" PRIx64, 
+          hnd->prime_fd, region.left, region.top, region.right, region.bottom, cpuUsage);
     return AIMAPPER_ERROR_NONE;
 }
 
@@ -412,6 +535,12 @@ int32_t GbmMesaMapperV5::getStandardMetadata(buffer_handle_t handle, F&& provide
         // This stride will be used in validateBufferSize(), and unit is pixels.
         return provide(static_cast<int32_t>(gralloc_gm_android_caculate_pixel_stride(hnd->format, hnd->stride)));
     }
+    if constexpr (metadataType == StandardMetadataType::NAME) {
+        // Provide a descriptive name for the buffer
+        std::string name = "GBM_Buffer_" + std::to_string(hnd->prime_fd) + 
+                          "_" + std::to_string(hnd->width) + "x" + std::to_string(hnd->height);
+        return provide(name);
+    }
 
     return AIMAPPER_ERROR_UNSUPPORTED;
 }
@@ -508,17 +637,28 @@ constexpr AIMapper_MetadataTypeDescription describeStandard(StandardMetadataType
 AIMapper_Error GbmMesaMapperV5::listSupportedMetadataTypes(
         const AIMapper_MetadataTypeDescription* _Nullable* _Nonnull outDescriptionList,
         size_t* _Nonnull outNumberOfDescriptions) {
-    static constexpr std::array<AIMapper_MetadataTypeDescription, 10> sSupportedMetadataTypes{
+    static constexpr std::array<AIMapper_MetadataTypeDescription, 21> sSupportedMetadataTypes{
         describeStandard(StandardMetadataType::BUFFER_ID, true, false),
-        describeStandard(StandardMetadataType::NAME, false, false),
+        describeStandard(StandardMetadataType::NAME, true, false),
         describeStandard(StandardMetadataType::WIDTH, true, false),
         describeStandard(StandardMetadataType::HEIGHT, true, false),
         describeStandard(StandardMetadataType::LAYER_COUNT, true, false),
         describeStandard(StandardMetadataType::PIXEL_FORMAT_REQUESTED, true, false),
+        describeStandard(StandardMetadataType::PIXEL_FORMAT_FOURCC, true, false),
+        describeStandard(StandardMetadataType::PIXEL_FORMAT_MODIFIER, true, false),
         describeStandard(StandardMetadataType::USAGE, true, false),
         describeStandard(StandardMetadataType::ALLOCATION_SIZE, true, false),
-        describeStandard(StandardMetadataType::STRIDE, true, false),
-        describeStandard(StandardMetadataType::PROTECTED_CONTENT, false, false)
+        describeStandard(StandardMetadataType::PROTECTED_CONTENT, true, false),
+        describeStandard(StandardMetadataType::COMPRESSION, true, false),
+        describeStandard(StandardMetadataType::INTERLACED, true, false),
+        describeStandard(StandardMetadataType::CHROMA_SITING, true, false),
+        describeStandard(StandardMetadataType::PLANE_LAYOUTS, true, false),
+        describeStandard(StandardMetadataType::CROP, true, false),
+        describeStandard(StandardMetadataType::DATASPACE, true, true),
+        describeStandard(StandardMetadataType::BLEND_MODE, true, true),
+        describeStandard(StandardMetadataType::SMPTE2086, true, true),
+        describeStandard(StandardMetadataType::CTA861_3, true, true),
+        describeStandard(StandardMetadataType::STRIDE, true, false)
     };
     *outDescriptionList = sSupportedMetadataTypes.data();
     *outNumberOfDescriptions = sSupportedMetadataTypes.size();
@@ -546,6 +686,26 @@ AIMapper_Error GbmMesaMapperV5::dumpAllBuffers(
     auto callback = [&](AIMapper_MetadataType type, const std::vector<uint8_t>& buffer) {
         dumpBufferCallback(context, type, buffer.data(), buffer.size());
     };
+
+    // Thread-safe iteration through all metadata to find active buffers
+    std::vector<int> activeFds;
+    {
+        std::lock_guard<std::mutex> lock(gralloc_metadata_mutex);
+        for (const auto& pair : gralloc_metadata_prime_fd_map) {
+            gralloc_metadata_t* metadata = pair.second;
+            if (metadata && metadata->prime_fd >= 0) {
+                activeFds.push_back(metadata->prime_fd);
+            }
+        }
+    }
+
+    log_i("Dumping %zu active buffers", activeFds.size());
+    for (int fd : activeFds) {
+        // Create a dummy handle for the callback
+        // Note: This is a workaround since we don't store actual handles
+        beginDumpBufferCallback(context, reinterpret_cast<buffer_handle_t>(static_cast<uintptr_t>(fd)));
+        log_d("Dumped buffer metadata for fd=%d", fd);
+    }
 
     return AIMAPPER_ERROR_NONE;
 }

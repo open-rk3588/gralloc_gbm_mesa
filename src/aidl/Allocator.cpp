@@ -34,6 +34,21 @@ ndk::ScopedAStatus convertToGBMDesc(const BufferDescriptorInfo& info, gralloc_bu
         return ToBinderStatus(AllocationError::BAD_DESCRIPTOR);
     }
 
+    // Check for reasonable size limits to prevent resource exhaustion
+    const uint32_t MAX_DIMENSION = 32768; // 32K pixels max
+    if (info.width > MAX_DIMENSION || info.height > MAX_DIMENSION) {
+        log_e("Buffer dimensions too large: %dx%d (max %d)", info.width, info.height, MAX_DIMENSION);
+        return ToBinderStatus(AllocationError::UNSUPPORTED);
+    }
+
+    // Check for potential overflow in size calculation
+    uint64_t totalPixels = static_cast<uint64_t>(info.width) * static_cast<uint64_t>(info.height);
+    const uint64_t MAX_PIXELS = UINT32_MAX; // Prevent overflow
+    if (totalPixels > MAX_PIXELS) {
+        log_e("Buffer total pixel count too large: %" PRIu64 " (max %" PRIu64 ")", totalPixels, MAX_PIXELS);
+        return ToBinderStatus(AllocationError::UNSUPPORTED);
+    }
+
     outResult->width = static_cast<uint32_t>(info.width);
     outResult->height = static_cast<uint32_t>(info.height);
 
@@ -42,11 +57,22 @@ ndk::ScopedAStatus convertToGBMDesc(const BufferDescriptorInfo& info, gralloc_bu
         return ToBinderStatus(AllocationError::UNSUPPORTED);
     }
 
+    // Validate pixel format
+    uint32_t gbmFormat = gralloc_gm_android_format_to_gbm_format(static_cast<uint32_t>(info.format));
+    if (gbmFormat == 0) {
+        log_e("Unsupported pixel format: %d", static_cast<int>(info.format));
+        return ToBinderStatus(AllocationError::UNSUPPORTED);
+    }
+
     outResult->android_format = static_cast<uint32_t>(info.format);
     outResult->android_usage = static_cast<uint32_t>(info.usage);
     outResult->android_reserved_size = static_cast<uint32_t>(info.reservedSize);
     outResult->layer_count = static_cast<uint32_t>(info.layerCount);
-    outResult->gbm_format = -1; // GBM FourCC format should be convert in gralloc_gm
+    outResult->gbm_format = gbmFormat;
+    
+    log_v("Converted descriptor: %dx%d, format=%d->%d, usage=0x%x", 
+          outResult->width, outResult->height, outResult->android_format, 
+          outResult->gbm_format, outResult->android_usage);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -206,8 +232,14 @@ ndk::ScopedAStatus GbmMesaAllocator::isSupported(const BufferDescriptorInfo& des
         }
     }
 
-    // TODO: Call the gralloc_is_desc_support()
-    *outResult = true;
+    struct gralloc_buffer_desc gbmDesc = {};
+    ndk::ScopedAStatus status = convertToGBMDesc(descriptor, &gbmDesc);
+    if (!status.isOk()) {
+        *outResult = false;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    *outResult = gralloc_is_desc_support(&gbmDesc);
     return ndk::ScopedAStatus::ok();
 }
 
